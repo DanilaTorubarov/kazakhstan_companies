@@ -49,14 +49,15 @@ HEADERS = {
 }
 
 MAX_PAGES = 200          # предохранитель от бесконечного цикла
-REQUEST_DELAY = 0.5      # пауза между запросами, чтобы не долбить сайт
+REQUEST_DELAY = 0.2      # пауза между запросами, чтобы не долбить сайт
+
+
+PAGE_SIZE = 50  # компаний на странице; сайт поддерживает pageSize=50
 
 
 def get_page_url(page: int) -> str:
-    """Формирует URL страницы списка. Поправьте под реальную схему пагинации."""
-    if page == 1:
-        return LIST_URL
-    return f"{LIST_URL}?page={page}"
+    """Формирует URL страницы списка."""
+    return f"{LIST_URL}?page={page}&pageSize={PAGE_SIZE}"
 
 
 def clean_text(s: str) -> str:
@@ -74,20 +75,19 @@ def parse_card(card) -> dict:
     # БИН — span.gray внутри первого div.flex
     flex_div = card.find("div", class_="flex")
     if flex_div:
-        bin_span = flex_div.find("span", class_="gray")
+        bin_span = flex_div.find("div", class_="gray")
         if bin_span:
             bin_text = clean_text(bin_span.get_text())
             # если в спане текст вида "БИН 123456789012" — вытащим только цифры
             digits = re.search(r"\d{10,15}", bin_text)
             data["БИН"] = digits.group(0) if digits else bin_text
-
     # Благонадёжность — цифра в span внутри div.reliability
     rel_div = card.find("div", class_="reliability")
-    if rel_div:
-        rel_span = rel_div.find("span")
+    rel_div=str(rel_div).replace("><","|~|").split("|~|")
+    if rel_div[2]:  
+        rel_span = rel_div[2].find("span")
         if rel_span:
-            data["Благонадёжность"] = clean_text(rel_span.get_text())
-
+            data["Благонадёжность"] = rel_span
     # Остальные характеристики: последовательные пары span.gray + span.item
     # (за исключением того gray-спана, что уже использован для БИН)
     gray_spans = card.find_all("span", class_="gray")
@@ -113,8 +113,8 @@ def fetch_page(page: int):
     if not section:
         return []
 
-    # Карточки — прямые дочерние div секции
-    cards = section.find_all("div", recursive=False)
+    # Карточка компании — это div.card внутри section.list
+    cards = section.find_all("div", class_="card")
     return cards
 
 
