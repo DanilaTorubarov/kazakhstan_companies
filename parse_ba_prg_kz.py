@@ -1,15 +1,15 @@
 """
 Парсер списка компаний с ba.prg.kz/list -> Excel.
 
-Логика разбора карточки (на основе структуры сайта):
+Логика разбора карточки в списке (page=N&pageSize=M):
   <section class="list">
-    <div ...>                       <- карточка компании
-        <a>Название компании</a>
+    <div class="card">                  <- карточка компании
+        <a href="/kato/BIN-slug/">Название компании</a>
         <div class="flex">
             <span class="gray">БИН ...номер...</span>
         </div>
         <div class="reliability">
-            <span>85</span>         <- цифра благонадёжности
+            <span>85</span>              <- цифра благонадёжности
         </div>
         <span class="gray">Дата основания</span>
         <span class="item">01.01.2010</span>
@@ -20,17 +20,18 @@
     ... другие карточки ...
   </section>
 
-Пары span.gray / span.item собираются в словарь {характеристика: значение}
-и превращаются в отдельные колонки таблицы (у разных карточек могут быть
-разные наборы характеристик — скрипт сам объединит все встреченные колонки).
+Поиск класса "gray"/"item" сделан без привязки к конкретному тегу
+(span или div) — на случай если разметка отличается местами.
 
-Если список компаний разбит на страницы (пагинация), скрипт последовательно
-дёргает ?page=1,2,3... пока на странице не перестанут попадаться карточки.
-Если сайт использует другую схему пагинации (например, подгрузку через
-отдельный API-запрос), нужно будет поправить функцию get_page_url().
+Телефон в списке НЕ выводится, поэтому для колонки "Телефоны" скрипт
+дополнительно заходит на страницу каждой компании (ссылка берётся из <a>
+в карточке) и вытаскивает все <a href="tel:...">.
+Это заметно увеличивает число запросов (1 доп. запрос на каждую компанию),
+поэтому есть флаг FETCH_PHONES, чтобы это можно было отключить.
 """
 
 import re
+import sys
 import time
 import requests
 from bs4 import BeautifulSoup
@@ -48,11 +49,11 @@ HEADERS = {
     )
 }
 
-MAX_PAGES = 200          # предохранитель от бесконечного цикла
-REQUEST_DELAY = 0.2      # пауза между запросами, чтобы не долбить сайт
-
-
-PAGE_SIZE = 50  # компаний на странице; сайт поддерживает pageSize=50
+MAX_PAGES = 6700          # предохранитель от бесконечного цикла
+REQUEST_DELAY = 0.3      # пауза между запросами списка
+DETAIL_DELAY = 0.3       # пауза между запросами детальных страниц (за телефонами)
+PAGE_SIZE = 50            # компаний на странице
+FETCH_PHONES = True       # ходить ли на страницу каждой компании за телефоном
 
 
 def get_page_url(page: int) -> str:
@@ -64,38 +65,51 @@ def clean_text(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
 
+def find_class(container, class_name):
+    """Ищет первый тег с данным классом независимо от имени тега (span/div/...)."""
+    return container.find(class_=class_name)
+
+
+def find_all_class(container, class_name):
+    return container.find_all(class_=class_name)
+
+
 def parse_card(card) -> dict:
-    """Достаёт из одной карточки: название, БИН, благонадёжность и пары gray/item."""
+    """Достаёт из одной карточки: название, ссылку, БИН, благонадёжность, пары gray/item."""
     data = {}
 
-    # Название компании — первый <a> в карточке
+    # Название компании и ссылка на детальную страницу — первый <a> в карточке
     a_tag = card.find("a")
     data["Название"] = clean_text(a_tag.get_text()) if a_tag else ""
+    detail_url = ""
+    if a_tag and a_tag.get("href"):
+        href = a_tag["href"]
+        detail_url = href if href.startswith("http") else BASE_URL + href
+    data["_detail_url"] = detail_url  # служебное поле, в итоговую таблицу не идёт как есть
 
-    # БИН — span.gray внутри первого div.flex
+    # БИН — класс "gray" внутри первого div.flex
     flex_div = card.find("div", class_="flex")
     if flex_div:
-        bin_span = flex_div.find("div", class_="gray")
-        if bin_span:
-            bin_text = clean_text(bin_span.get_text())
-            # если в спане текст вида "БИН 123456789012" — вытащим только цифры
+        bin_tag = find_class(flex_div, "gray")
+        if bin_tag:
+            bin_text = clean_text(bin_tag.get_text())
             digits = re.search(r"\d{10,15}", bin_text)
             data["БИН"] = digits.group(0) if digits else bin_text
-    # Благонадёжность — цифра в span внутри div.reliability
-    rel_div = card.find("div", class_="reliability")
-    rel_div=str(rel_div).replace("><","|~|").split("|~|")
-    if rel_div[2]:  
-        rel_span = rel_div[2].find("span")
-        if rel_span:
-            data["Благонадёжность"] = rel_span
-    # Остальные характеристики: последовательные пары span.gray + span.item
-    # (за исключением того gray-спана, что уже использован для БИН)
-    gray_spans = card.find_all("span", class_="gray")
-    for gray in gray_spans:
+
+    # # Благонадёжность — цифра внутри div.reliability
+    # rel_div = card.find("div", class_="reliability")
+    # if rel_div:
+    #     rel_span = rel_div.find("span")
+    #     if rel_span:
+    #         data["Благонадёжность"] = clean_text(rel_span.get_text())
+
+    # Остальные характеристики: пары class="gray" (лейбл) + следующий class="item" (значение)
+    gray_tags = find_all_class(card, "gray")
+    for gray in gray_tags:
         if flex_div and gray.parent == flex_div:
             continue  # это БИН, уже обработан
         label = clean_text(gray.get_text())
-        item = gray.find_next_sibling("span", class_="item")
+        item = gray.find_next_sibling(class_="item")
         value = clean_text(item.get_text()) if item else ""
         if label:
             data[label] = value
@@ -113,14 +127,72 @@ def fetch_page(page: int):
     if not section:
         return []
 
-    # Карточка компании — это div.card внутри section.list
     cards = section.find_all("div", class_="card")
     return cards
 
 
+def fetch_phones(detail_url: str) -> str:
+    """Заходит на страницу компании и собирает все номера из <a href="tel:...">."""
+    if not detail_url:
+        return ""
+    try:
+        resp = requests.get(detail_url, headers=HEADERS, timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as e:
+        print(f"  Не удалось получить телефон ({detail_url}): {e}")
+        return ""
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    tel_links = soup.find_all("a", href=re.compile(r"^tel:"))
+    phones = []
+    for tel in tel_links:
+        num = tel["href"].replace("tel:", "").strip()
+        text = clean_text(tel.get_text())
+        value = text if text else num
+        if value and value not in phones:
+            phones.append(value)
+    return "; ".join(phones)
+
+
+def parse_cli_args():
+    """
+    Разбирает аргументы вида key=value, переданные при запуске скрипта:
+        python parse_ba_prg_kz.py pages=1
+        python parse_ba_prg_kz.py pages=2 pagesize=20 phones=false output=test.xlsx
+
+    Поддерживаемые ключи:
+        pages     -> сколько страниц списка обработать (по умолчанию MAX_PAGES)
+        pagesize  -> сколько компаний на страницу (по умолчанию PAGE_SIZE)
+        phones    -> true/false — ходить ли за телефонами (по умолчанию FETCH_PHONES)
+        output    -> имя xlsx-файла (по умолчанию OUTPUT_XLSX)
+    """
+    global MAX_PAGES, PAGE_SIZE, FETCH_PHONES, OUTPUT_XLSX
+
+    for arg in sys.argv[1:]:
+        if "=" not in arg:
+            print(f"Игнорирую непонятный аргумент: {arg}")
+            continue
+        key, value = arg.split("=", 1)
+        key = key.strip().lower()
+        value = value.strip()
+
+        if key == "pages":
+            MAX_PAGES = int(value)
+        elif key == "pagesize":
+            PAGE_SIZE = int(value)
+        elif key == "phones":
+            FETCH_PHONES = value.lower() in ("1", "true", "yes", "on")
+        elif key == "output":
+            OUTPUT_XLSX = value
+        else:
+            print(f"Неизвестный аргумент: {key}")
+
+
 def main():
+    parse_cli_args()
+
     all_rows = []
-    columns_order = []  # чтобы сохранить порядок появления колонок
+    columns_order = []
 
     for page in range(1, MAX_PAGES + 1):
         print(f"Загружаю страницу {page}...")
@@ -137,7 +209,14 @@ def main():
         for card in cards:
             row = parse_card(card)
             if not row.get("Название") and not row.get("БИН"):
-                continue  # пропускаем пустые/служебные div
+                continue
+
+            detail_url = row.pop("_detail_url", "")
+
+            if FETCH_PHONES and detail_url:
+                row["Телефоны"] = fetch_phones(detail_url)
+                time.sleep(DETAIL_DELAY)
+
             all_rows.append(row)
             for key in row.keys():
                 if key not in columns_order:
@@ -146,11 +225,10 @@ def main():
         time.sleep(REQUEST_DELAY)
 
     if not all_rows:
-        print("Не удалось найти ни одной компании. Проверьте селекторы (структура сайта могла отличаться).")
+        print("Не удалось найти ни одной компании. Проверьте селекторы.")
         return
 
-    # Гарантируем, что базовые колонки идут первыми
-    priority = ["Название", "БИН", "Благонадёжность"]
+    priority = ["Название", "БИН", "Благонадёжность", "Телефоны"]
     ordered_columns = [c for c in priority if c in columns_order] + \
                        [c for c in columns_order if c not in priority]
 
@@ -162,7 +240,6 @@ def main():
     for row in all_rows:
         ws.append([row.get(col, "") for col in ordered_columns])
 
-    # Автоширина колонок
     for i, col in enumerate(ordered_columns, start=1):
         max_len = max([len(col)] + [len(str(r.get(col, ""))) for r in all_rows])
         ws.column_dimensions[get_column_letter(i)].width = min(max_len + 2, 50)
