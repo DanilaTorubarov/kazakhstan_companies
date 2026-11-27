@@ -1,0 +1,11 @@
+{
+  "bin": "bin",
+  "name": "nameru",
+  "reg_date": "datereg",
+  "address": "addressru",
+  "oked": "okedru",
+  "director": "director",
+  "status": "statusru",
+  "name_kz": "namekz",
+  "record_id": "id"
+}

@@ -1,0 +1,12 @@
+.venv/
+.env
+data/raw/
+data/afsa_emails.json
+out/
+__pycache__/
+*.pyc
+data/additions.jsonl
+data/phone_checks.csv
+build/
+dist/
+*.spec

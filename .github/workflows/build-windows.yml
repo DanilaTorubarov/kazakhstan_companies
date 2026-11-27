@@ -1,0 +1,38 @@
+name: Build Windows kzreg.exe
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "parser/**"
+      - ".github/workflows/build-windows.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r parser/requirements.txt pyinstaller
+
+      - name: Build kzreg.exe
+        working-directory: parser
+        run: |
+          pyinstaller --noconfirm --onefile --console --name kzreg run_kzreg.py
+
+      - name: Upload kzreg.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kzreg-windows
+          path: parser/dist/kzreg.exe

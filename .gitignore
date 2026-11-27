@@ -1,0 +1,14 @@
+.DS_Store
+*.zip
+**/__pycache__/
+*.pyc
+parser/.venv/
+parser/.env
+parser/out/
+parser/data/raw/
+parser/data/afsa_emails.json
+parser/data/additions.jsonl
+parser/data/phone_checks.csv
+parser/build/
+parser/dist/
+parser/*.spec
