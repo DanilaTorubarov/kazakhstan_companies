@@ -5,12 +5,11 @@ rather than eGov. In gbd_ul they appear with BIN digits 5..7 == "409" and
 almost never have phone numbers, while publicreg.myafsa.com publishes their
 registered email address on /details/<BIN>/.
 """
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 import html
 import json
 import re
-import threading
+import time
 from typing import Dict, List, Optional, Tuple
 
 import requests
@@ -23,7 +22,7 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
 
-_THREAD_LOCAL = threading.local()
+_RETRYABLE_STATUSES = (429, 500, 502, 503, 504)
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
@@ -52,13 +51,11 @@ def _clean_html(raw):
     return _SPACE_RE.sub(" ", text).strip()
 
 
-def _get_session():
+def _make_session():
     # type: () -> requests.Session
-    session = getattr(_THREAD_LOCAL, "session", None)
-    if session is None:
-        session = requests.Session()
-        session.headers["User-Agent"] = USER_AGENT
-        _THREAD_LOCAL.session = session
+    session = requests.Session()
+    session.headers["User-Agent"] = USER_AGENT
+    session.headers["Accept-Language"] = "en-US,en;q=0.9"
     return session
 
 
@@ -72,7 +69,7 @@ def is_aifc(record, mapping):
     return "частная компания" in name or "private company" in name
 
 
-def _load_cache():
+def load_cache():
     # type: () -> Dict[str, str]
     path = config.AFSA_CACHE_PATH
     if not path.exists():
@@ -84,6 +81,9 @@ def _load_cache():
     except (OSError, ValueError):
         pass
     return {}
+
+
+_load_cache = load_cache
 
 
 def _save_cache(cache):
@@ -122,6 +122,12 @@ def _parse_detail_html(html_text):
     email = _clean_val(attrs.get("registered email address", ""))
     if "@" not in email:
         email = ""
+        for k, v in attrs.items():
+            if any(token in k for token in ("email", "e-mail", "почт")):
+                candidate = _clean_val(v)
+                if "@" in candidate:
+                    email = candidate
+                    break
 
     return {
         "bin": _clean_val(attrs.get("bin", "")),
@@ -135,31 +141,61 @@ def _parse_detail_html(html_text):
     }
 
 
-def fetch_details(bin_number, session=None, timeout=15):
-    # type: (str, Optional[requests.Session], int) -> Dict[str, str]
-    """Fetch company details from publicreg.myafsa.com/details/<BIN>/."""
+def _fetch_details_with_error(bin_number, session=None, timeout=20, retries=3, pause=0.6):
+    # type: (str, Optional[requests.Session], int, int, float) -> Tuple[Dict[str, str], Optional[str]]
+    """Fetch company details from /details/<BIN>/ with retries, returning (details, error)."""
     if not bin_number:
-        return {}
-    sess = session or _get_session()
+        return {}, None
+    sess = session or _make_session()
     url = "%s/details/%s/" % (AFSA_BASE, bin_number)
-    try:
-        resp = sess.get(url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
-        if resp.status_code != 200:
-            return {}
-        return _parse_detail_html(resp.text)
-    except requests.RequestException:
-        return {}
+    last_err = None
+
+    for attempt in range(retries):
+        try:
+            resp = sess.get(url, timeout=timeout)
+            if resp.status_code == 200:
+                parsed = _parse_detail_html(resp.text)
+                if parsed:
+                    return parsed, None
+                last_err = "unexpected HTML (table-boarded not found)"
+                if attempt < 1:
+                    time.sleep(pause)
+                    continue
+                return {}, last_err
+            if resp.status_code == 404:
+                return {}, "HTTP 404"
+            last_err = "HTTP %s" % resp.status_code
+            if resp.status_code not in _RETRYABLE_STATUSES:
+                return {}, last_err
+        except requests.RequestException as exc:
+            last_err = str(exc)
+
+        if attempt + 1 < retries:
+            time.sleep(pause * (2 ** attempt))
+
+    return {}, last_err
 
 
-def fetch_email(bin_number, session=None, timeout=15):
-    # type: (str, Optional[requests.Session], int) -> str
+def fetch_details(bin_number, session=None, timeout=20, retries=3, pause=0.6):
+    # type: (str, Optional[requests.Session], int, int, float) -> Dict[str, str]
+    """Fetch company details from publicreg.myafsa.com/details/<BIN>/."""
+    details, _err = _fetch_details_with_error(
+        bin_number, session=session, timeout=timeout, retries=retries, pause=pause
+    )
+    return details
+
+
+def fetch_email(bin_number, session=None, timeout=20, retries=3, pause=0.6):
+    # type: (str, Optional[requests.Session], int, int, float) -> str
     """Return the registered email for `bin_number`, or empty string."""
-    return fetch_details(bin_number, session=session, timeout=timeout).get("email", "")
+    return fetch_details(
+        bin_number, session=session, timeout=timeout, retries=retries, pause=pause
+    ).get("email", "")
 
 
-def enrich_emails(records, mapping, log=None, max_workers=6, use_cache=True):
-    # type: (List[Dict], Dict, Optional[callable], int, bool) -> Dict[str, str]
-    """Look up AFSA emails for all AIFC / ЧК records in `records`."""
+def enrich_emails(records, mapping, log=None, use_cache=True, pause=0.2):
+    # type: (List[Dict], Dict, Optional[callable], bool, float) -> Dict[str, str]
+    """Look up AFSA emails sequentially over a keep-alive session for all AIFC / ЧК records."""
     aifc_bins = []
     seen_bins = set()
     for record in records:
@@ -173,7 +209,7 @@ def enrich_emails(records, mapping, log=None, max_workers=6, use_cache=True):
     if not aifc_bins:
         return {}
 
-    cache = _load_cache() if use_cache else {}
+    cache = load_cache() if use_cache else {}
     result = {}
     to_fetch = []
     for bin_num in aifc_bins:
@@ -183,26 +219,30 @@ def enrich_emails(records, mapping, log=None, max_workers=6, use_cache=True):
         else:
             to_fetch.append(bin_num)
 
+    errors = []
     if to_fetch:
         updated_cache = False
-        workers = min(max_workers, len(to_fetch))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(fetch_email, b): b for b in to_fetch}
-            for future in as_completed(futures):
-                bin_num = futures[future]
-                try:
-                    email = future.result()
-                except Exception:
-                    email = ""
-                if email:
-                    result[bin_num] = email
-                    if use_cache:
-                        cache[bin_num] = email
-                        updated_cache = True
+        sess = _make_session()
+        for idx, bin_num in enumerate(to_fetch):
+            details, err = _fetch_details_with_error(bin_num, session=sess)
+            email = details.get("email", "")
+            if email:
+                result[bin_num] = email
+                if use_cache:
+                    cache[bin_num] = email
+                    updated_cache = True
+            elif err and err != "HTTP 404":
+                errors.append((bin_num, err))
+            if pause > 0 and idx + 1 < len(to_fetch):
+                time.sleep(pause)
         if use_cache and updated_cache:
             _save_cache(cache)
 
     if log:
+        if errors:
+            sample_bin, sample_err = errors[0]
+            log("МФЦА/ЧК: ошибки при запросе к publicreg.myafsa.com (%d шт.), пример (%s): %s"
+                % (len(errors), sample_bin, sample_err))
         log("МФЦА/ЧК: найдено email для %d из %d компаний." % (len(result), len(aifc_bins)))
     return result
 
@@ -219,15 +259,14 @@ def _parse_roc_date(text):
     return None
 
 
-def fetch_recent(days_back=7, target_day=None, only_private=True, log=None, max_pages=15, max_workers=6):
-    # type: (int, Optional[date], bool, Optional[callable], int, int) -> Tuple[List[Dict], Dict[str, str]]
+def fetch_recent(days_back=7, target_day=None, only_private=True, log=None, max_pages=15, pause=0.2):
+    # type: (int, Optional[date], bool, Optional[callable], int, float) -> Tuple[List[Dict], Dict[str, str]]
     """Fetch recent AIFC registrations from /roc/ and enrich them with details/emails.
 
     Returns (records, emails) where `records` follow the gbd_ul field names so
     `export.write(..., mapping=STATIC_MAPPING, emails=emails)` works directly.
     """
-    sess = requests.Session()
-    sess.headers["User-Agent"] = USER_AGENT
+    sess = _make_session()
 
     cutoff = target_day if target_day is not None else (date.today() - timedelta(days=days_back))
     entries_by_bin = {}
@@ -285,21 +324,17 @@ def fetch_recent(days_back=7, target_day=None, only_private=True, log=None, max_
     if log:
         log("Найдено компаний в МФЦА: %d. Загружаю email и детали..." % len(ordered_bins))
 
-    cache = _load_cache()
+    cache = load_cache()
     updated_cache = False
     emails = {}
+    errors = []
 
-    workers = min(max_workers, len(ordered_bins))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(fetch_details, b): b for b in ordered_bins}
-        for future in as_completed(futures):
-            bin_num = futures[future]
-            try:
-                details = future.result()
-            except Exception:
-                details = {}
-            if not details:
-                continue
+    for idx, bin_num in enumerate(ordered_bins):
+        details, err = _fetch_details_with_error(bin_num, session=sess)
+        if not details:
+            if err and err != "HTTP 404":
+                errors.append((bin_num, err))
+        else:
             record = entries_by_bin[bin_num]
             if details.get("business_nature"):
                 record["okedru"] = details["business_nature"]
@@ -310,9 +345,16 @@ def fetch_recent(days_back=7, target_day=None, only_private=True, log=None, max_
                 if cache.get(bin_num) != details["email"]:
                     cache[bin_num] = details["email"]
                     updated_cache = True
+        if pause > 0 and idx + 1 < len(ordered_bins):
+            time.sleep(pause)
 
     if updated_cache:
         _save_cache(cache)
+
+    if log and errors:
+        sample_bin, sample_err = errors[0]
+        log("МФЦА/ЧК: ошибки при запросе к publicreg.myafsa.com (%d шт.), пример (%s): %s"
+            % (len(errors), sample_bin, sample_err))
 
     records = [entries_by_bin[b] for b in ordered_bins]
     records.sort(key=lambda r: (r["datereg"], r["nameru"]), reverse=True)

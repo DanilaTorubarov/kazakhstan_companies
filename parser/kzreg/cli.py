@@ -384,6 +384,48 @@ def cmd_report(args):
         _open_folder(out.parent)
 
 
+def _backfill_afsa_emails(mapping, back, city, all_cities, skip_days=None):
+    """Retry missing AFSA emails for recent cached days and refresh their Excel files."""
+    skip = set(skip_days or ())
+    days = [d for d in store.available()
+            if d >= date.today() - timedelta(days=back) and d not in skip]
+    if not days:
+        return
+
+    cache = afsa.load_cache()
+    for day in days:
+        records = list(store.read(day))
+        if not all_cities:
+            records = [r for r in records if filters.in_city(r, mapping, city)]
+        if not records:
+            continue
+        records.sort(key=lambda r: schema.get(r, mapping, "name"))
+
+        missing_bins = [
+            schema.get(r, mapping, "bin")
+            for r in records
+            if afsa.is_aifc(r, mapping) and not cache.get(schema.get(r, mapping, "bin"), "")
+        ]
+        if not missing_bins:
+            continue
+
+        emails = afsa.enrich_emails(records, mapping, log=_say)
+        newly_resolved = [b for b in missing_bins if emails.get(b)]
+        if not newly_resolved:
+            continue
+
+        cache.update({b: emails[b] for b in newly_resolved})
+        out = config.out_dir() / ("companies-%s-%s.xlsx" % (
+            "kz" if all_cities else city, day.isoformat()))
+        try:
+            export.write(records, mapping, out,
+                         sheet_title="Зарег. %s" % day.strftime("%d.%m.%Y"),
+                         emails=emails)
+            _say("Обновлён файл за %s (добавлены email МФЦА): %s" % (day, out))
+        except PermissionError:
+            _say("Не удалось обновить %s — файл открыт в Excel, закройте его и запустите программу ещё раз." % out)
+
+
 def cmd_run(args):
     client, mapping = _prepare(args)
 
@@ -411,6 +453,10 @@ def cmd_run(args):
     if args.recheck:
         _recheck(client, mapping, args.recheck, args.city, args.all_cities,
                  use_afsa=not getattr(args, "no_afsa", False))
+
+    if not getattr(args, "no_afsa", False):
+        _backfill_afsa_emails(mapping, args.back, args.city, args.all_cities,
+                              skip_days=set(targets))
 
     if getattr(args, "open", False):
         _open_folder(config.out_dir())
