@@ -207,10 +207,10 @@ def cmd_fetch(args):
 
 
 def _pending_days(client, mapping, args):
-    """Working days in the look-back window that have not been exported yet.
+    """Working days in the look-back window that have not been exported yet for this city.
 
-    Previously the tool only ever took a single day - the latest populated one -
-    so a missed run silently lost that day for good.
+    Checking per-city Excel outputs lets the user switch between cities on the
+    same day (reusing cached raw data without extra API calls).
     """
     yesterday = date.today() - timedelta(days=1)
     _say("Ищу рабочие дни, за которые ещё не было выгрузки...")
@@ -218,10 +218,17 @@ def _pending_days(client, mapping, args):
         yesterday, args.back, date_field=mapping["reg_date"],
         log=lambda d, n: _say("  %s %s: %s" % (
             d, d.strftime("%a"), n if n else "выходной / нет данных")))
-    cached = set(store.available())
-    pending = [d for d in days if d not in cached]
-    if not cached and pending:
-        # First ever run: just the newest day, not a week of backlog.
+
+    scope = "kz" if getattr(args, "all_cities", False) else args.city
+    out_dir = config.out_dir()
+    exported_for_scope = {
+        d for d in days
+        if (out_dir / ("companies-%s-%s.xlsx" % (scope, d.isoformat()))).exists()
+    }
+    has_any_export = out_dir.exists() and any(out_dir.glob("companies-%s-*.xlsx" % scope))
+    pending = [d for d in days if d not in exported_for_scope]
+    if not has_any_export and pending:
+        # First ever run for this city: just the newest day, not a week of backlog.
         pending = pending[-1:]
     return pending
 
@@ -605,12 +612,47 @@ def build_parser():
     return parser
 
 
+_CITY_MENU = {
+    "": ["--city", "astana"],
+    "1": ["--city", "astana"],
+    "2": ["--city", "almaty"],
+    "3": ["--city", "karaganda"],
+    "4": ["--city", "shymkent"],
+    "5": ["--all-cities"],
+}
+
+
+def _choose_city():
+    """Ask which city to export when launched interactively without CLI flags."""
+    print()
+    print("=" * 58)
+    print("  Выберите город для выгрузки новых компаний:")
+    print("=" * 58)
+    print("  1. Астана (по умолчанию)")
+    print("  2. Алматы")
+    print("  3. Караганда")
+    print("  4. Шымкент")
+    print("  5. Весь Казахстан")
+    print()
+
+    while True:
+        try:
+            choice = input("Введите номер (1-5) и нажмите Enter [1]: ").strip()
+        except EOFError:
+            return ["--city", "astana"]
+        if choice in _CITY_MENU:
+            print()
+            return list(_CITY_MENU[choice])
+        print("Неверный выбор. Введите цифру от 1 до 5 (или просто Enter для Астаны).")
+
+
 def _interactive_default():
     """Zero-config flow when launched without arguments (e.g. double-clicking kzreg.exe)."""
     config.load_dotenv()
     if not os.environ.get("DATA_EGOV_API_KEY", "").strip():
         cmd_setup(argparse.Namespace())
-    args = build_parser().parse_args(["run", "--open"])
+    city_flags = _choose_city()
+    args = build_parser().parse_args(["run", "--open"] + city_flags)
     args.func(args)
 
 
